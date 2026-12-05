@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ProcessPoolExecutor
 import json
 import argparse
 import os
@@ -124,7 +125,6 @@ def evaluate_double_ood_qnta(
 
             inner_seed = 20000 + w_idx * 10 + f_idx
 
-            # The panel quantile uses calibration concentrations alone.
             q_neg90_M = conformal_quantile(cal_df["eval_conc_M"].to_numpy(dtype=float), alpha)
             q_neg95_M = conformal_quantile(cal_df["eval_conc_M"].to_numpy(dtype=float), 0.05)
 
@@ -155,13 +155,11 @@ def evaluate_double_ood_qnta(
                 fit_df, cal_df, obs_multi_cols, "target_underest", "Workflow_ID", "Compound", "murcko_scaffold", [0]
             )
 
-            # Match mean workflow coverage using source data.
             cal_2d_s = m_2d_single.predict_zero_anchor(cal_df, obs_single_cols)
             target_cal_macro = float(cal_df.assign(_c=(cal_df["target_underest"] <= cal_2d_s)).groupby("Workflow_ID")["_c"].mean().mean())
             wf_c_src = [((g["target_underest"].to_numpy(float)[:, None] <= grid_c[None, :]).mean(axis=0)) for _, g in src_clean.groupby("Workflow_ID")]
             q_covmatched = float(grid_c[min(int(np.searchsorted(np.mean(np.vstack(wf_c_src), axis=0), target_cal_macro)), len(grid_c) - 1)])
 
-            # Calibrate false clearance and confirmation burden on the source workflows.
             cal_true_M = cal_df["eval_conc_M"].to_numpy(dtype=float)
             cal_lrf = cal_df["log_rf"].to_numpy(dtype=float)
             cal_u90_s = 10.0 ** (cal_lrf + cal_2d_s)
@@ -462,7 +460,6 @@ def compute_tail_action_matched_and_loso(
         g = oof_act_df[oof_act_df["method"] == oof_key]
         act_rows.append(_summarize_pred_slice(g, oof_key, prov))
 
-    # Test-matched multipliers use the evaluation outcomes and are retrospective comparators.
     base_g = comb[comb["method"] == "2D_Linear_SingleEst_m0"].reset_index(drop=True)
     c_rf_arr = 10.0 ** base_g["log_rf"].to_numpy(dtype=float)
     t_arr = base_g["true_M"].to_numpy(dtype=float)
@@ -556,7 +553,6 @@ def compute_perturbation_and_malm2026_sensitivity(
             }
         )
 
-    # Malm et al. (2026) identify four workflow pairs from the same instruments.
     ver_methods = ["Homoscedastic_CP", "1D_Linear_SingleEst", "1D_Linear_MultiEst", "2D_Linear_SingleEst_m0", "2D_Linear_MultiEst_m0"]
     sibling_pairs = {
         "L22": "L40",
@@ -601,7 +597,6 @@ def compute_perturbation_and_malm2026_sensitivity(
             }
         )
 
-    # Hold the sibling workflow out of both fitting and calibration.
     dv0, _, _, _ = prepare_observable_qnta_df(df_rep_raw)
     wfs_0 = sorted([w for w, cnt in dv0["Workflow_ID"].value_counts().items() if cnt >= 40])
     dv0 = dv0[dv0["Workflow_ID"].isin(wfs_0)].copy().reset_index(drop=True)
@@ -687,7 +682,7 @@ def compute_perturbation_and_malm2026_sensitivity(
         )
 
     rep_corr = df_rep_raw.copy()
-    for mcol in ["RandFor-IE", "MLR-IE", "Structural similarity", "Close eluting", "Parent - TP"]:
+    for mcol in ["RandFor-IE", "Structural similarity", "Close eluting", "Parent - TP"]:
         if mcol in rep_corr.columns:
             mask39 = rep_corr["Laboratory"] == "L39"
             rep_corr.loc[mask39, mcol] = pd.to_numeric(rep_corr.loc[mask39, mcol], errors="coerce") * 10.0
@@ -696,69 +691,98 @@ def compute_perturbation_and_malm2026_sensitivity(
         ("Malm2026_L39_10xDilutionCorrected_39Wfs", rep_corr),
         ("Malm2026_L39_Excluded_38Wfs", df_rep_raw[df_rep_raw["Laboratory"] != "L39"].copy()),
     ]:
-        dv, _, _, _ = prepare_observable_qnta_df(df_in)
-        wfs_v = sorted([w for w, cnt in dv["Workflow_ID"].value_counts().items() if cnt >= 40])
-        dv = dv[dv["Workflow_ID"].isin(wfs_v)].copy().reset_index(drop=True)
-        scafs_v = sorted(dv["murcko_scaffold"].unique())
-        outer_v = np.array_split(np.random.default_rng(20261118).permutation(scafs_v), 5)
-        v_collect = {k: [] for k in ver_methods}
-        for w_idx, held_wf in enumerate(wfs_v):
-            rng_cal = np.random.default_rng(10000 + w_idx)
-            src_all = dv[dv["Workflow_ID"] != held_wf]
-            te_wf = dv[dv["Workflow_ID"] == held_wf].reset_index(drop=True)
-            cal_wfs = set(rng_cal.choice(sorted(src_all["Workflow_ID"].unique()), size=8, replace=False))
-            for f_idx, test_scafs in enumerate(outer_v):
-                t_set = set(test_scafs)
-                te_eval = te_wf[te_wf["murcko_scaffold"].isin(t_set)].reset_index(drop=True)
-                if len(te_eval) == 0:
-                    continue
-                eval_ik = set(te_eval["ik14"].unique())
-                src_clean = src_all[(~src_all["murcko_scaffold"].isin(t_set)) & (~src_all["ik14"].isin(eval_ik))]
-                fit_df = src_clean[~src_clean["Workflow_ID"].isin(cal_wfs)].reset_index(drop=True)
-                cal_df = src_clean[src_clean["Workflow_ID"].isin(cal_wfs)].reset_index(drop=True)
-                inner_seed = 20000 + w_idx * 10 + f_idx
-
-                q_h = conformal_quantile(cal_df["target_underest"].to_numpy(float), 0.10)
-                m1s = BifactorCrossFitCQR(alpha=0.10, learner="Linear", mode="1D_Full", base_quantile=0.82, seed=inner_seed).fit(
-                    fit_df, cal_df, obs_single_cols, "target_underest", "Workflow_ID", "Compound", "murcko_scaffold", [0]
-                )
-                m1 = BifactorCrossFitCQR(alpha=0.10, learner="Linear", mode="1D_Full", base_quantile=0.82, seed=inner_seed).fit(
-                    fit_df, cal_df, obs_multi_cols, "target_underest", "Workflow_ID", "Compound", "murcko_scaffold", [0]
-                )
-                m2s = BifactorCrossFitCQR(alpha=0.10, learner="Linear", mode="2D_ScaffoldCrossFit", base_quantile=0.82, seed=inner_seed).fit(
-                    fit_df, cal_df, obs_single_cols, "target_underest", "Workflow_ID", "Compound", "murcko_scaffold", [0]
-                )
-                m2m = BifactorCrossFitCQR(alpha=0.10, learner="Linear", mode="2D_ScaffoldCrossFit", base_quantile=0.82, seed=inner_seed).fit(
-                    fit_df, cal_df, obs_multi_cols, "target_underest", "Workflow_ID", "Compound", "murcko_scaffold", [0]
-                )
-                lrf = te_eval["log_rf"].to_numpy(float)
-                trM = te_eval["eval_conc_M"].to_numpy(float)
-                for mk, b_arr in [
-                    ("Homoscedastic_CP", np.full(len(te_eval), q_h)),
-                    ("1D_Linear_SingleEst", m1s.predict_zero_anchor(te_eval, obs_single_cols)),
-                    ("1D_Linear_MultiEst", m1.predict_zero_anchor(te_eval, obs_multi_cols)),
-                    ("2D_Linear_SingleEst_m0", m2s.predict_zero_anchor(te_eval, obs_single_cols)),
-                    ("2D_Linear_MultiEst_m0", m2m.predict_zero_anchor(te_eval, obs_multi_cols)),
-                ]:
-                    uM = 10.0 ** (lrf + b_arr)
-                    v_collect[mk].append(pd.DataFrame({"Workflow_ID": held_wf, "true_M": trM, "ucl_M": uM, "covered": (trM <= uM).astype(int), "rat": uM / trM}))
-        for mk, lst in v_collect.items():
-            gv = pd.concat(lst, ignore_index=True)
-            pwv = gv.groupby("Workflow_ID").agg(cov=("covered", "mean"), med_r=("rat", "median"))
-            exv = gv[gv["true_M"] >= 1.2e-6]
-            ver_rows.append(
-                {
-                    "source_version_variant": var_lbl,
-                    "method": mk,
-                    "n_workflows": int(len(pwv)),
-                    "macro_coverage_pct": float(pwv["cov"].mean() * 100.0),
-                    "worst_workflow_coverage_pct": float(pwv["cov"].min() * 100.0),
-                    "workflows_ge_85pct": float((pwv["cov"] >= 0.85).mean() * 100.0),
-                    "median_UCL_over_True": float(pwv["med_r"].median()),
-                    "exceedance_fcr_1p2uM_pct": float((exv["ucl_M"] < 1.2e-6).mean() * 100.0),
-                }
-            )
+        ver_rows.extend(_evaluate_malm2026_variant(var_lbl, df_in, obs_single_cols, obs_multi_cols, ver_methods, jobs=4))
     return pd.DataFrame(pert_rows), pd.DataFrame(ver_rows)
+
+
+def _eval_malm2026_variant_wf(task: tuple) -> dict[str, list[pd.DataFrame]]:
+    w_idx, held_wf, dv, outer_v, obs_single_cols, obs_multi_cols, ver_methods = task
+    rng_cal = np.random.default_rng(10000 + w_idx)
+    src_all = dv[dv["Workflow_ID"] != held_wf]
+    te_wf = dv[dv["Workflow_ID"] == held_wf].reset_index(drop=True)
+    cal_wfs = set(rng_cal.choice(sorted(src_all["Workflow_ID"].unique()), size=8, replace=False))
+    local_collect: dict[str, list[pd.DataFrame]] = {k: [] for k in ver_methods}
+    for f_idx, test_scafs in enumerate(outer_v):
+        t_set = set(test_scafs)
+        te_eval = te_wf[te_wf["murcko_scaffold"].isin(t_set)].reset_index(drop=True)
+        if len(te_eval) == 0:
+            continue
+        eval_ik = set(te_eval["ik14"].unique())
+        src_clean = src_all[(~src_all["murcko_scaffold"].isin(t_set)) & (~src_all["ik14"].isin(eval_ik))]
+        fit_df = src_clean[~src_clean["Workflow_ID"].isin(cal_wfs)].reset_index(drop=True)
+        cal_df = src_clean[src_clean["Workflow_ID"].isin(cal_wfs)].reset_index(drop=True)
+        inner_seed = 20000 + w_idx * 10 + f_idx
+
+        q_h = conformal_quantile(cal_df["target_underest"].to_numpy(float), 0.10)
+        m1s = BifactorCrossFitCQR(alpha=0.10, learner="Linear", mode="1D_Full", base_quantile=0.82, seed=inner_seed).fit(
+            fit_df, cal_df, obs_single_cols, "target_underest", "Workflow_ID", "Compound", "murcko_scaffold", [0]
+        )
+        m1 = BifactorCrossFitCQR(alpha=0.10, learner="Linear", mode="1D_Full", base_quantile=0.82, seed=inner_seed).fit(
+            fit_df, cal_df, obs_multi_cols, "target_underest", "Workflow_ID", "Compound", "murcko_scaffold", [0]
+        )
+        m2s = BifactorCrossFitCQR(alpha=0.10, learner="Linear", mode="2D_ScaffoldCrossFit", base_quantile=0.82, seed=inner_seed).fit(
+            fit_df, cal_df, obs_single_cols, "target_underest", "Workflow_ID", "Compound", "murcko_scaffold", [0]
+        )
+        m2m = BifactorCrossFitCQR(alpha=0.10, learner="Linear", mode="2D_ScaffoldCrossFit", base_quantile=0.82, seed=inner_seed).fit(
+            fit_df, cal_df, obs_multi_cols, "target_underest", "Workflow_ID", "Compound", "murcko_scaffold", [0]
+        )
+        lrf = te_eval["log_rf"].to_numpy(float)
+        trM = te_eval["eval_conc_M"].to_numpy(float)
+        for mk, b_arr in [
+            ("Homoscedastic_CP", np.full(len(te_eval), q_h)),
+            ("1D_Linear_SingleEst", m1s.predict_zero_anchor(te_eval, obs_single_cols)),
+            ("1D_Linear_MultiEst", m1.predict_zero_anchor(te_eval, obs_multi_cols)),
+            ("2D_Linear_SingleEst_m0", m2s.predict_zero_anchor(te_eval, obs_single_cols)),
+            ("2D_Linear_MultiEst_m0", m2m.predict_zero_anchor(te_eval, obs_multi_cols)),
+        ]:
+            uM = 10.0 ** (lrf + b_arr)
+            local_collect[mk].append(
+                pd.DataFrame({"Workflow_ID": held_wf, "true_M": trM, "ucl_M": uM, "covered": (trM <= uM).astype(int), "rat": uM / trM})
+            )
+    return local_collect
+
+
+def _evaluate_malm2026_variant(
+    var_lbl: str,
+    df_in: pd.DataFrame,
+    obs_single_cols: list[str],
+    obs_multi_cols: list[str],
+    ver_methods: list[str],
+    jobs: int = 4,
+) -> list[dict]:
+    dv, _, _, _ = prepare_observable_qnta_df(df_in)
+    wfs_v = sorted([w for w, cnt in dv["Workflow_ID"].value_counts().items() if cnt >= 40])
+    dv = dv[dv["Workflow_ID"].isin(wfs_v)].copy().reset_index(drop=True)
+    scafs_v = sorted(dv["murcko_scaffold"].unique())
+    outer_v = np.array_split(np.random.default_rng(20261118).permutation(scafs_v), 5)
+    tasks = [(w_idx, held_wf, dv, outer_v, obs_single_cols, obs_multi_cols, ver_methods) for w_idx, held_wf in enumerate(wfs_v)]
+    v_collect: dict[str, list[pd.DataFrame]] = {k: [] for k in ver_methods}
+    if jobs > 1:
+        with ProcessPoolExecutor(max_workers=jobs) as ex:
+            results = list(ex.map(_eval_malm2026_variant_wf, tasks))
+    else:
+        results = [_eval_malm2026_variant_wf(t) for t in tasks]
+    for res_wf in results:
+        for mk in ver_methods:
+            v_collect[mk].extend(res_wf[mk])
+    out_rows = []
+    for mk, lst in v_collect.items():
+        gv = pd.concat(lst, ignore_index=True)
+        pwv = gv.groupby("Workflow_ID").agg(cov=("covered", "mean"), med_r=("rat", "median"))
+        exv = gv[gv["true_M"] >= 1.2e-6]
+        out_rows.append(
+            {
+                "source_version_variant": var_lbl,
+                "method": mk,
+                "n_workflows": int(len(pwv)),
+                "macro_coverage_pct": float(pwv["cov"].mean() * 100.0),
+                "worst_workflow_coverage_pct": float(pwv["cov"].min() * 100.0),
+                "workflows_ge_85pct": float((pwv["cov"] >= 0.85).mean() * 100.0),
+                "median_UCL_over_True": float(pwv["med_r"].median()),
+                "exceedance_fcr_1p2uM_pct": float((exv["ucl_M"] < 1.2e-6).mean() * 100.0),
+            }
+        )
+    return out_rows
 
 
 def evaluate_watchlist_lolo(d: pd.DataFrame, obs_single_cols: list[str], obs_multi_cols: list[str], alpha: float = 0.10) -> pd.DataFrame:
@@ -1083,6 +1107,8 @@ def main() -> None:
     parser.add_argument("--references-only", action="store_true", help="Recompute only the paired table-reference analysis.")
     parser.add_argument("--partition-decisions-only", action="store_true",
                         help="Recompute five threshold-decision partitions for the three main comparison rules.")
+    parser.add_argument("--malm2026-l39-only", action="store_true",
+                        help="Recompute Malm2026_L39_10xDilutionCorrected_39Wfs rows in exp2_malm2026_version_sensitivity.csv.")
     parser.add_argument("--jobs", type=int, choices=range(1,9),
                         help="Parallel workers for the reference and partition fits (1 through 8; defaults to 1 and 4, respectively).")
     parser.add_argument("--example", action="store_true", help="Refit one S8c benchmark fold and print one held-out example as CSV.")
@@ -1100,6 +1126,31 @@ def main() -> None:
     d, obs_single_cols, obs_multi_cols, qnta_meta = prepare_observable_qnta_df(df_rep)
     if args.example or args.example_input is not None:
         print(prediction_example(d, obs_single_cols, args.workflow, args.fold, args.example_input).to_csv(index=False), end="")
+        return
+    if args.malm2026_l39_only:
+        ver_methods = ["Homoscedastic_CP", "1D_Linear_SingleEst", "1D_Linear_MultiEst", "2D_Linear_SingleEst_m0", "2D_Linear_MultiEst_m0"]
+        rep_corr = df_rep.copy()
+        for mcol in ["RandFor-IE", "Structural similarity", "Close eluting", "Parent - TP"]:
+            if mcol in rep_corr.columns:
+                mask39 = rep_corr["Laboratory"] == "L39"
+                rep_corr.loc[mask39, mcol] = pd.to_numeric(rep_corr.loc[mask39, mcol], errors="coerce") * 10.0
+        upd_rows = pd.DataFrame(
+            _evaluate_malm2026_variant("Malm2026_L39_10xDilutionCorrected_39Wfs", rep_corr, obs_single_cols, obs_multi_cols, ver_methods, jobs=args.jobs or 8)
+        )
+        ver_path = tab_dir / "exp2_malm2026_version_sensitivity.csv"
+        existing = pd.read_csv(ver_path)
+        out_list = []
+        replaced = False
+        for _, r in existing.iterrows():
+            if r["source_version_variant"] == "Malm2026_L39_10xDilutionCorrected_39Wfs":
+                if not replaced:
+                    out_list.append(upd_rows)
+                    replaced = True
+            else:
+                out_list.append(pd.DataFrame([r]))
+        merged = pd.concat(out_list, ignore_index=True)
+        merged.to_csv(ver_path, index=False)
+        print(upd_rows.to_string(index=False))
         return
     partition_file = tab_dir / "exp2_partition_stability_seeds.csv"
     if args.partition_decisions_only:

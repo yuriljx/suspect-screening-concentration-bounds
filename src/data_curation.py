@@ -35,9 +35,7 @@ _SMARTS_PATTERNS = compile_motifs({
     "carboxylic_acid": ("[CX3](=O)[OX2H1]",),
     "phenol_or_enol": ("[OX2H1]-[c]", "[OX2H1]-[CX3]=[CX3]"),
     "sulfonamide_or_sulfonic": ("[SX4](=O)(=O)[NX3,OX2H]",),
-    # Count carbonyls (including esters) and non-acyl ether oxygens.
     "carbonyl_ester_ether": ("[CX3]=[OX1]", "[OX2;!$([O]-[CX3]=[OX1])]([#6])[#6]"),
-    # Triazine isomers and azoles with adjacent or separated heteroatoms.
     "triazine_or_azole": ("n1nnccc1", "n1ncncc1", "n1cncnc1", "n1[n,o,s]aaa1", "n1a[n,o,s]aa1"),
     "benzothiazole_or_thiazole": ("c1ncsc1",),
     "phosphate_or_phosphonate": ("[PX4](=O)([OX2])[OX2]",),

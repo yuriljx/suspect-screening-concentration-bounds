@@ -309,7 +309,6 @@ def run_ablation3_kruve(kruve_df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFr
 def run_ablation4_alpha_and_reprocessed(
     d_rep: pd.DataFrame, d_reproc: pd.DataFrame, obs_single_cols: list[str], obs_multi_cols: list[str]
 ) -> pd.DataFrame:
-    # The paired-tier sensitivity follows Malm et al. (2026) and excludes workflow L2.
     dr_m26 = d_reproc[d_reproc["Workflow_ID"] != "L2"].copy()
     dr_m26["_mat"] = dr_m26["Sample"].str[:2]
     dr_m26["_tier"] = dr_m26["Sample"].str[2:]

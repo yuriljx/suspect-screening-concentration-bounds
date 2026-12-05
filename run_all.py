@@ -6,7 +6,7 @@ from pathlib import Path
 from scripts.publication_tables import TABLE_CAPTIONS, build_supporting_data, publication_tables
 
 ROOT = Path(__file__).resolve().parent
-SCRIPTS = ('01_curate_and_verify_data.py', '02_run_kruve_transfer_exp.py', '03_run_malm_qnta_crc_exp.py', '04_run_blindspot_triage_exp.py', '07_run_ablation_suite.py', '10_run_wong_external_validation.py', '05_generate_figures_tables.py', '08_generate_toc_and_si_figures.py')
+SCRIPTS = ('01_curate_and_verify_data.py', '02_run_kruve_transfer_exp.py', '03_run_malm_qnta_crc_exp.py', '04_run_blindspot_triage_exp.py', '07_run_ablation_suite.py', '10_run_variance_shrinkage_pfas_suite.py', '12_run_voi_network_and_boundary_suite.py', '05_generate_figures_tables.py', '08_generate_toc_and_si_figures.py')
 
 if __name__ == "__main__":
     env = os.environ.copy()

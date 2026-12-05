@@ -32,7 +32,6 @@ def predict_reference_response(targets: pd.DataFrame, archive: pd.DataFrame) -> 
     feat = RDKIT_PHYSCHEM_COLS + [f"mfp_{b}" for b in range(64)]
     output = targets[["ik14", "murcko_scaffold"]].copy()
     fields = ["kruve_pred_log_response_ood", "source_train_rows", "source_train_ik14", "source_train_scaffolds"]
-    # Scaffolds absent from the source can share an exclusion mask and a fitted model.
     cache = {}
     for scaffold, target in targets.groupby("murcko_scaffold", sort=True):
         exclude = (source["murcko_scaffold"] == scaffold) | source["ik14"].isin(target["ik14"])

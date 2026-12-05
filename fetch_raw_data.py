@@ -2,31 +2,39 @@
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import urllib.request
 import tempfile
 from pathlib import Path
-import pandas as pd
 
 ROOT = Path(__file__).resolve().parent
 
 UPSTREAM_URL_CANDIDATES: dict[str, list[str]] = {
     "kruve_20200805_entire_dataset.csv": [
-        "https://raw.githubusercontent.com/kruvelab/Ionization_Efficiency_Collection/master/data/20200805_entire_dataset.csv",
+        "https://raw.githubusercontent.com/kruvelab/Ionization_Efficiency_Collection/a85b9acb89b0a3e50d31775837f1001939643d98/data/20200805_entire_dataset.csv",
     ],
     "malm2024_ac4c02902_si_001.xlsx": [
         "https://pure.uva.nl/ws/files/230184510/ac4c02902_si_001.xlsx",
+        "https://ndownloader.figshare.com/files/49556895",
         "https://pmc.ncbi.nlm.nih.gov/articles/instance/11483430/bin/ac4c02902_si_001.xlsx",
     ],
     "malm2024_ac4c02902_si_002.xlsx": [
         "https://pure.uva.nl/ws/files/230184512/ac4c02902_si_002.xlsx",
+        "https://ndownloader.figshare.com/files/49556898",
         "https://pmc.ncbi.nlm.nih.gov/articles/instance/11483430/bin/ac4c02902_si_002.xlsx",
     ],
-    "wong2025_jf5c00264_si_002.xlsx": [
-        "https://pasteur.epa.gov/uploads/10.23719/d-9tbw/jf5c00264_si_002.xlsx",
+    "pu2025_216_2025_5796_MOESM2_ESM.xlsx": [
+        "https://pasteur.epa.gov/uploads/10.23719/d-5dvh/216_2025_5796_MOESM2_ESM.xlsx",
+        "https://static-content.springer.com/esm/art%3A10.1007%2Fs00216-025-05796-1/MediaObjects/216_2025_5796_MOESM2_ESM.xlsx",
     ],
-    "wong2025_jf5c00264_si_007.xlsx": [
-        "https://pasteur.epa.gov/uploads/10.23719/d-9tbw/jf5c00264_si_007.xlsx",
+    "pu2024_216_2023_5117_MOESM1_ESM.zip": [
+        "https://static-content.springer.com/esm/art%3A10.1007%2Fs00216-023-05117-4/MediaObjects/216_2023_5117_MOESM1_ESM.zip",
+        "https://pmc.ncbi.nlm.nih.gov/articles/instance/10850229/bin/216_2023_5117_MOESM1_ESM.zip",
+    ],
+    "kruve2021_Results_samples.csv": [
+        "https://raw.githubusercontent.com/kruvelab/semi-quantification-water-micropollutants/60de66714545fda9486f5bcbdb2432348f5d80fe/Results_samples.csv",
+        "https://raw.githubusercontent.com/kruvelab/semi-quantification-water-micropollutants/main/Results_samples.csv",
     ],
 }
 
@@ -34,8 +42,9 @@ MANUAL_LANDING_PAGES: dict[str, str] = {
     "kruve_20200805_entire_dataset.csv": "https://github.com/kruvelab/Ionization_Efficiency_Collection",
     "malm2024_ac4c02902_si_001.xlsx": "https://dare.uva.nl/id/1cfcd697-104d-4ddd-984e-9edf2f7dc0e8 (or DOI: 10.1021/acs.analchem.4c02902)",
     "malm2024_ac4c02902_si_002.xlsx": "https://dare.uva.nl/id/1cfcd697-104d-4ddd-984e-9edf2f7dc0e8 (or DOI: 10.1021/acs.analchem.4c02902)",
-    "wong2025_jf5c00264_si_002.xlsx": "https://doi.org/10.23719/d-9tbw (or DOI: 10.1021/acs.jafc.5c00264)",
-    "wong2025_jf5c00264_si_007.xlsx": "https://doi.org/10.23719/d-9tbw (or DOI: 10.1021/acs.jafc.5c00264)",
+    "pu2025_216_2025_5796_MOESM2_ESM.xlsx": "https://doi.org/10.23719/d-5dvh (or DOI: 10.1007/s00216-025-05796-1)",
+    "pu2024_216_2023_5117_MOESM1_ESM.zip": "https://doi.org/10.1007/s00216-023-05117-4 (PMC10850229)",
+    "kruve2021_Results_samples.csv": "https://github.com/kruvelab/semi-quantification-water-micropollutants (DOI: 10.1007/s00216-020-03109-2)",
 }
 
 
@@ -56,9 +65,10 @@ def verify_exact(path: Path, exp_bytes: int, exp_sha: str) -> bool:
 def main() -> None:
     raw_dir = ROOT / "data" / "raw"
     raw_dir.mkdir(parents=True, exist_ok=True)
-    manifest = pd.read_csv(ROOT / "data" / "FILE_MANIFEST.csv")
+    with (ROOT / "data/FILE_MANIFEST.csv").open(encoding="utf-8-sig", newline="") as handle:
+        manifest = list(csv.DictReader(handle))
 
-    for _, row in manifest.iterrows():
+    for row in manifest:
         fname = str(row["filename"])
         exp_bytes = int(row["size_bytes"])
         exp_sha = str(row["sha256"]).strip()

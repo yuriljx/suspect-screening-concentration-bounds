@@ -132,7 +132,6 @@ def evaluate_prioritization(grid_rep: pd.DataFrame, table_dir: Path, prediction_
     panels = []
     scores = []
 
-    # The shared-list design uses the same six QC compounds in training and held-out workflows.
     all_compounds = sorted(d["Compound"].unique())
     workflows = sorted(d["Workflow_ID"].unique())
 
@@ -191,7 +190,6 @@ def evaluate_prioritization(grid_rep: pd.DataFrame, table_dir: Path, prediction_
             scores.append(pooled_wl[["Workflow_ID", "Sample", "Compound", "unreported"] + wl_methods].assign(
                 split="watchlist", partition=qc_seed, fold=None))
 
-    # Rank candidates within each held-out scaffold fold, where a single model scores the entire panel.
     ood_methods = [
         "Random_Baseline",
         "Polarity_Mass_Rule",
@@ -213,7 +211,6 @@ def evaluate_prioritization(grid_rep: pd.DataFrame, table_dir: Path, prediction_
             te = d[d["murcko_scaffold"].isin(t_set)].copy()
             assert len(set(tr["ik14"]) & set(te["ik14"])) == 0
 
-            # QC compounds come from training scaffolds and contribute run summaries only.
             rng_q = np.random.default_rng(8000 + rep_i * 20 + f_idx)
             tr_c_list = sorted(tr["Compound"].unique())
             qc6 = set(rng_q.choice(tr_c_list, size=min(6, len(tr_c_list)), replace=False))

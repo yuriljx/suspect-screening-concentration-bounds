@@ -67,8 +67,6 @@ UPSTREAM_URL = (
     "https://github.com/kruvelab/Ionization_Efficiency_Collection/blob/"
     "8c51c60a3078c5131e43edbd79fb68e6fb5a945d/Analytica_Chimica_Acta_Tutorial_Review.Rmd"
 )
-# Source scripts define these transformations of logRF_original.
-# Imported response scales retain their published zero points.
 SCALES = {
     ("Aalizadeh", "-"): ("imported log response", "logRF_original, supplied in aalizadeh_neg_natural_products.csv", "source-defined; no anchor recalculated in compilation", "328-L381"),
     ("Abrahamsson", "+"): ("reference-normalized RF", "log10(RF/RF_anchor)", "scopolamine hydrochloride", "410-L419"),
@@ -232,7 +230,7 @@ def main() -> None:
     df = pd.read_csv(proc_dir / "kruve_reported_response.csv", low_memory=False)
     if not np.allclose(df[RESPONSE], df.logRF_original):
         raise ValueError("Curated log response disagrees with the raw archive field.")
-    df["curated_row_number"] = np.arange(len(df)) + 2  # CSV header is row 1.
+    df["curated_row_number"] = np.arange(len(df)) + 2
     make_scale_table(df).to_csv(tab / "exp1_kruve_source_scales.csv", index=False)
     stats = df.groupby("publication").agg(n=("ik14", "size"), compounds=("ik14", "nunique"))
     ge40 = sorted(stats.index[stats.n >= 40])
@@ -249,13 +247,11 @@ def main() -> None:
         def panel_seed(m, j):
             return 50000 + i * 100 + m * 10 + j
         records.extend(panels(cp, target, regime, 0, BUDGETS, panel_seed))
-        # Restrict anchors and test compounds to one instrument and polarity within the held-out study.
         instruments = target.groupby(["instrument_model", "ESI_mode"])
         if len(instruments) > 1:
             for (model, mode), g in instruments:
                 if g.ik14.nunique() >= 14:
                     records.extend(panels(cp, g, CONDITION, 0, [10], panel_seed, condition=f"{model} | {mode}"))
-        # This subset uses analyte-to-reference ratios with study-specific reference compounds and conditions.
         if pub in paired and pub not in {"Aalizadeh", "Liigand"}:
             subset = src[~src.publication.isin(["Aalizadeh", "Liigand"])]
             ref_cal = choose_calibration(subset, np.random.default_rng(202601 + i))

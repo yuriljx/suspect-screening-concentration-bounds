@@ -115,7 +115,6 @@ class LocationScaleAnchorCP:
         self.q_matched_: Dict[int, float] = {}
         self.q_affine_: Dict[int, float] = {}
         self.q_scale_only_: Dict[int, float] = {}
-        # All corrections use the same source draw and the first archived row for each sampled compound.
         groups = []
         for _, group in cal_df.groupby(lab_col):
             p = group[y_pred_col].to_numpy(float)

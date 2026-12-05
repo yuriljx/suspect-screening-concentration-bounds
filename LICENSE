@@ -1,6 +1,6 @@
 MIT License (Original Software Code Only)
 
-Scope Note: This MIT License applies solely to the original Python source code in this package (`src/`, `scripts/`, `tests/`, `fetch_raw_data.py`, and `run_all.py`). Upstream benchmark datasets and the derived structure crosswalk (`data/raw/wong2025_pesticide_smiles_curated.csv`) are NOT covered by this MIT License and remain subject to their respective upstream public-domain and database terms documented in `README.md` and `data/FILE_MANIFEST.csv`.
+Scope Note: This MIT License applies solely to the original Python source code in this package (`src/`, `scripts/`, `tests/`, `fetch_raw_data.py`, and `run_all.py`). Upstream benchmark datasets retrieved by `fetch_raw_data.py` are NOT covered by this MIT License and remain subject to their respective upstream publication and repository terms documented in `README.md` and `data/FILE_MANIFEST.csv`.
 
 Copyright (c) 2026 Jixiao Li
 

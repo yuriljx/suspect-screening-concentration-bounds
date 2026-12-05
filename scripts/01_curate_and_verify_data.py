@@ -1,9 +1,10 @@
-"""Verify source files and derive eligibility tables and molecular descriptors for the three benchmarks."""
+"""Verify six input files and derive the HRMS benchmark tables and molecular descriptors."""
 
 from __future__ import annotations
 
 import json
 import os
+import re as _re
 import sys
 from pathlib import Path
 
@@ -17,32 +18,207 @@ from src.data_curation import (
     RDKIT_PHYSCHEM_COLS,
     build_master_eligibility_grid,
     compute_molecular_table,
-    largest_fragment_mol,
     read_xlsx_raw_grid,
     read_xlsx_sheet,
     verify_raw_files,
 )
 
-UNIFIED_MASS_TOL_DA = 0.025
+
+def curate_pu2024_and_kruve2021_external(raw_dir: Path, proc_dir: Path) -> dict:
+    """Curate independent Pu et al. 2024 native PFAS and Kruve et al. 2021 Swiss groundwater cross-study transfer tables."""
+    import tempfile
+    import zipfile
+    from rdkit import Chem
+
+    with zipfile.ZipFile(raw_dir / "pu2024_216_2023_5117_MOESM1_ESM.zip") as zf:
+        xlsx_bytes = zf.read("Pu_et_al_2023_qNTA_metrics_Supplementary_File_5.xlsx")
+    with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as tmp:
+        tmp_p = Path(tmp.name)
+        tmp_p.write_bytes(xlsx_bytes)
+    try:
+        grid = read_xlsx_raw_grid(tmp_p, "Table S3")
+    finally:
+        if tmp_p.exists():
+            tmp_p.unlink()
+
+    rows24 = []
+    for r in grid[2:]:
+        if not r or not str(r[0]).strip():
+            continue
+        try:
+            rows24.append(
+                {
+                    "Native_ID_24": str(r[0]).strip(),
+                    "IS_24": str(r[1]).strip(),
+                    "True_ng_mL": float(r[2]),
+                    "Replicate": str(r[3]).strip(),
+                    "CD_Area": float(r[6]) if str(r[6]).strip() else np.nan,
+                    "BRFexp_Best_ng_mL": float(r[38]) if str(r[38]).strip() else np.nan,
+                    "BRFexp_Upper_ng_mL": float(r[39]) if str(r[39]).strip() else np.nan,
+                    "BRFglob_Best_ng_mL": float(r[48]) if str(r[48]).strip() else np.nan,
+                    "BRFglob_Upper_ng_mL": float(r[49]) if str(r[49]).strip() else np.nan,
+                }
+            )
+        except Exception:
+            continue
+    df24 = pd.DataFrame(rows24)
+    df24.to_csv(proc_dir / "pu2024_native_pfas_qnta.csv", index=False)
+
+    keep_cols = [
+        "Compound", "SMILES", "c_pred_IE", "c_pred_RT", "c_pred_parent", "c_M",
+        "logRF_pred", "logIE_pred", "RF", "Signal_corr", "Sample_type", "RT",
+        "Concentration", "Concentration_sample", "Type", "Sample_name", "mz", "MW",
+    ]
+    gw = pd.read_csv(raw_dir / "kruve2021_Results_samples.csv", usecols=keep_cols, low_memory=False)
+
+    def _ik14(smi: object) -> str | None:
+        if not isinstance(smi, str) or not smi.strip():
+            return None
+        mol = Chem.MolFromSmiles(smi.strip())
+        if mol is None:
+            return None
+        frags = Chem.GetMolFrags(mol, asMols=True, sanitizeFrags=True)
+        mol = max(frags, key=lambda f: f.GetNumHeavyAtoms())
+        return Chem.MolToInchiKey(mol)[:14]
+
+    uniq_smi = gw["SMILES"].dropna().unique().tolist()
+    smi_map = {s: _ik14(s) for s in uniq_smi}
+    gw["ik14"] = gw["SMILES"].map(smi_map)
+    gw["is_spiked_sample"] = gw["Sample_name"].astype(str).str.contains("spike", case=False, na=False).astype(int)
+    gw.to_csv(proc_dir / "kruve2021_swiss_groundwater_slim.csv", index=False)
+
+    return {
+        "pu2024_native_rows": int(len(df24)),
+        "pu2024_native_compounds": int(df24["Native_ID_24"].nunique()),
+        "kruve2021_groundwater_rows": int(len(gw)),
+        "kruve2021_unspiked_rows": int((gw["is_spiked_sample"] == 0).sum()),
+        "kruve2021_unique_ik14": int(gw["ik14"].nunique()),
+    }
 
 
-def _lookup_s1_reference_mass(s1_by_name: dict[str, tuple], s1_by_cas: dict[str, tuple], wr: pd.Series) -> tuple[float, str]:
-    """Read the neutral monoisotopic mass from the native pesticide listing in Table S1."""
-    nm = str(wr["s1_name"]).strip()
-    cas_raw = str(wr["cas"]).strip().split()[0] if pd.notna(wr["cas"]) else ""
-    rec = s1_by_name.get(nm) or (s1_by_cas.get(cas_raw) if cas_raw and cas_raw != "Not" else None)
-    if rec is None:
-        raise ValueError(f"Entry #{wr['number']} ({nm}, CAS={cas_raw}) not found in raw Wong Table S1 Native Pesticide Listing!")
-    s1_nm, s1_form, s1_cas, s1_mono, s1_add, s1_add_mz = rec
-    if s1_mono:
-        return float(s1_mono), f"TableS1_MonoisotopicMass({s1_nm})"
-    if s1_add_mz:
-        add_mz = float(s1_add_mz)
-        if "NH4" in s1_add:
-            return add_mz - 18.0338255, f"TableS1_AdductMinusNH4({s1_nm},{s1_form})"
-        if "+H" in s1_add.replace(" ", ""):
-            return add_mz - 1.0072765, f"TableS1_AdductMinusH({s1_nm},{s1_form})"
-    raise ValueError(f"No valid reference mass in raw Table S1 for #{wr['number']} ({nm})")
+def curate_pu2025_pfas(xlsx_path: Path, proc_dir: Path) -> tuple[pd.DataFrame, dict]:
+    """Curate the U.S. EPA / Kruve 2025 negative-mode PFAS multi-matrix qNTA archive (DOI: 10.23719/d-5dvh)."""
+    s1 = read_xlsx_sheet(xlsx_path, "Table S1")
+    s3 = read_xlsx_sheet(xlsx_path, "Table S3")
+    raw_s4 = read_xlsx_sheet(xlsx_path, "Table S4")
+
+    sub_hdr = raw_s4.iloc[0].tolist()
+    df = raw_s4.iloc[1:].copy().reset_index(drop=True)
+    if len(sub_hdr) < 50:
+        raise ValueError(f"Unexpected column count in Pu 2025 Table S4: {len(sub_hdr)}")
+
+    out = pd.DataFrame(
+        {
+            "Matrix": df.iloc[:, 0].astype(str).str.strip(),
+            "Chemical": df.iloc[:, 1].astype(str).str.strip(),
+            "MW": pd.to_numeric(df.iloc[:, 2], errors="coerce"),
+            "True_ng_g": pd.to_numeric(df.iloc[:, 3], errors="coerce"),
+            "True_uM": pd.to_numeric(df.iloc[:, 4], errors="coerce"),
+            "Replicate": pd.to_numeric(df.iloc[:, 5], errors="coerce"),
+            "Ion_Abundance": pd.to_numeric(df.iloc[:, 6], errors="coerce"),
+            "RF_uM_inv": pd.to_numeric(df.iloc[:, 7], errors="coerce"),
+            "logIE_Pred_S4": pd.to_numeric(df.iloc[:, 8], errors="coerce"),
+            "CC_Lower_ng_g": pd.to_numeric(df.iloc[:, 9], errors="coerce"),
+            "CC_Best_ng_g": pd.to_numeric(df.iloc[:, 10], errors="coerce"),
+            "CC_Upper_ng_g": pd.to_numeric(df.iloc[:, 11], errors="coerce"),
+            "BRFexp_Lower_ng_g": pd.to_numeric(df.iloc[:, 20], errors="coerce"),
+            "BRFexp_Best_ng_g": pd.to_numeric(df.iloc[:, 21], errors="coerce"),
+            "BRFexp_Upper_ng_g": pd.to_numeric(df.iloc[:, 22], errors="coerce"),
+            "BRFglob_Lower_ng_g": pd.to_numeric(df.iloc[:, 31], errors="coerce"),
+            "BRFglob_Best_ng_g": pd.to_numeric(df.iloc[:, 32], errors="coerce"),
+            "BRFglob_Upper_ng_g": pd.to_numeric(df.iloc[:, 33], errors="coerce"),
+            "IEreg_Lower_ng_g": pd.to_numeric(df.iloc[:, 42], errors="coerce"),
+            "IEreg_Best_ng_g": pd.to_numeric(df.iloc[:, 43], errors="coerce"),
+            "IEreg_Upper_ng_g": pd.to_numeric(df.iloc[:, 44], errors="coerce"),
+        }
+    )
+    out = out.dropna(subset=["True_ng_g", "True_uM"]).reset_index(drop=True)
+
+    s1_clean = s1.dropna(subset=["Short name"]).copy()
+    ml_to_short = dict(
+        zip(
+            s1_clean["Mass-Labeled Common Name"].astype(str).str.strip(),
+            s1_clean["Short name"].astype(str).str.strip(),
+        )
+    )
+    norm_ml = {k.replace(":", "").replace(" ", "").replace("-", ""): v for k, v in ml_to_short.items()}
+    sh_set = {k.replace(":", "").replace(" ", "").replace("-", ""): k for k in s1_clean["Short name"].astype(str).str.strip()}
+
+    def _resolve_native_id(ch: str) -> str:
+        c = ch.strip()
+        if c in ml_to_short:
+            return ml_to_short[c]
+        key = c.replace(":", "").replace(" ", "").replace("-", "")
+        if key in norm_ml:
+            return norm_ml[key]
+        key_stripped = _re.sub(r"^(?:d\d+|M\d*)", "", key)
+        if key_stripped in sh_set:
+            return sh_set[key_stripped]
+        return c
+
+    out["Native_ID"] = out["Chemical"].map(_resolve_native_id)
+
+    s1_meta = pd.DataFrame(
+        {
+            "Native_ID": s1_clean["Short name"].astype(str).str.strip(),
+            "Ion_group": s1_clean["Ionizing group"].astype(str).str.strip(),
+            "n_fluorinated_C": pd.to_numeric(s1_clean["# of fluorinated carbons"], errors="coerce"),
+            "Chain_length": pd.to_numeric(s1_clean["Chain length"], errors="coerce"),
+        }
+    ).drop_duplicates(subset=["Native_ID"])
+
+    s3_clean = s3.dropna(subset=["ID", "SMILES"]).copy()
+    s3_clean["Native_ID_norm"] = s3_clean["ID"].astype(str).str.strip().map(
+        lambda x: sh_set.get(x.replace(":", "").replace(" ", "").replace("-", ""), x)
+    )
+    s3_meta = pd.DataFrame(
+        {
+            "Native_ID": s3_clean["Native_ID_norm"],
+            "SMILES_clean": s3_clean["SMILES"].astype(str).str.strip(),
+            "Solvent_RT": pd.to_numeric(s3_clean["Solvent_RT"], errors="coerce"),
+            "DW_RT": pd.to_numeric(s3_clean["DW_RT"], errors="coerce"),
+            "Sludge_RT": pd.to_numeric(s3_clean["Sludge_RT"], errors="coerce"),
+            "Used_in_IE_Model": pd.to_numeric(s3_clean["Used_in_Model"], errors="coerce"),
+            "logIE_LOO": pd.to_numeric(s3_clean["logIE_Predicted_LOO"], errors="coerce"),
+        }
+    ).drop_duplicates(subset=["Native_ID"])
+
+    mol_tbl = compute_molecular_table(s3_meta["SMILES_clean"].unique().tolist(), n_fp_bits=32)
+    s3_with_rdkit = s3_meta.merge(mol_tbl, left_on="SMILES_clean", right_on="raw_smiles", how="left")
+
+    merged = out.merge(s1_meta, on="Native_ID", how="left").merge(s3_with_rdkit, on="Native_ID", how="left")
+    if merged["SMILES_clean"].isna().any():
+        missing_ids = sorted(merged.loc[merged["SMILES_clean"].isna(), "Chemical"].unique().tolist())
+        raise ValueError(f"Unmapped PFAS chemicals in Pu 2025 Table S4: {missing_ids}")
+
+    merged["RT_matrix_min"] = np.where(
+        merged["Matrix"] == "Solvent",
+        merged["Solvent_RT"],
+        np.where(merged["Matrix"] == "DW", merged["DW_RT"], merged["Sludge_RT"]),
+    )
+    merged.to_csv(proc_dir / "pu2025_pfas_matrix_qnta.csv", index=False)
+
+    complete_3 = merged[
+        merged["BRFexp_Best_ng_g"].notna()
+        & (merged["BRFexp_Best_ng_g"] > 0)
+        & merged["BRFglob_Best_ng_g"].notna()
+        & (merged["BRFglob_Best_ng_g"] > 0)
+        & merged["IEreg_Best_ng_g"].notna()
+        & (merged["IEreg_Best_ng_g"] > 0)
+    ]
+    stats = {
+        "total_valid_rows": int(len(merged)),
+        "complete_three_estimator_rows": int(len(complete_3)),
+        "unique_mass_labeled_pfas": int(merged["Chemical"].nunique()),
+        "evaluable_iereg_pfas": int(complete_3["Chemical"].nunique()),
+        "excluded_non_iereg_pfas": sorted(set(merged["Native_ID"]) - set(complete_3["Native_ID"])),
+        "matrices": {k: int(v) for k, v in merged["Matrix"].value_counts().items()},
+        "conc_min_ng_g": round(float(merged["True_ng_g"].min()), 3),
+        "conc_max_ng_g": round(float(merged["True_ng_g"].max()), 1),
+        "dynamic_range_fold": round(float(merged["True_ng_g"].max() / merged["True_ng_g"].min()), 1),
+        "ionizing_groups": {k: int(v) for k, v in s1_meta["Ion_group"].value_counts().items()},
+    }
+    return merged, stats
 
 
 def main() -> None:
@@ -54,10 +230,18 @@ def main() -> None:
     tab_dir.mkdir(parents=True, exist_ok=True)
     audit_dir.mkdir(parents=True, exist_ok=True)
 
-    verify_raw_files(ROOT / "data" / "FILE_MANIFEST.csv", raw_dir, {
-        "kruve_20200805_entire_dataset.csv", "malm2024_ac4c02902_si_001.xlsx", "malm2024_ac4c02902_si_002.xlsx",
-        "wong2025_jf5c00264_si_002.xlsx", "wong2025_jf5c00264_si_007.xlsx", "wong2025_pesticide_smiles_curated.csv",
-    })
+    verify_raw_files(
+        ROOT / "data" / "FILE_MANIFEST.csv",
+        raw_dir,
+        {
+            "kruve_20200805_entire_dataset.csv",
+            "malm2024_ac4c02902_si_001.xlsx",
+            "malm2024_ac4c02902_si_002.xlsx",
+            "pu2025_216_2025_5796_MOESM2_ESM.xlsx",
+            "pu2024_216_2023_5117_MOESM1_ESM.zip",
+            "kruve2021_Results_samples.csv",
+        },
+    )
 
     df_k = pd.read_csv(raw_dir / "kruve_20200805_entire_dataset.csv", encoding="latin1", low_memory=False)
     df_k["reported_log_response"] = pd.to_numeric(df_k["logRF_original"], errors="coerce")
@@ -104,7 +288,6 @@ def main() -> None:
     comp_curated = comp_df.merge(m_mol_df, left_on="SMILES_clean", right_on="raw_smiles", how="left")
     comp_curated.to_csv(proc_dir / "malm2024_compounds_rdkit.csv", index=False)
 
-    # Table S6b identifies the three storage-unstable suspects excluded across samples.
     all_45_suspects = sorted(comp_curated[comp_curated["Kind of compound"] == "Suspect"]["Compound"].dropna().unique().tolist())
     s2a_clean = df_s2a.dropna(subset=["Compound"]).copy()
     s2a_clean["Sa_M"] = pd.to_numeric(s2a_clean["Concentration sample Sa (M)"], errors="coerce")
@@ -114,7 +297,6 @@ def main() -> None:
     stable_42_suspects = [c for c in all_45_suspects if c not in set(globally_excluded_unstable)]
     assert len(all_45_suspects) == 45 and len(ilis_in_s2a) == 3 and len(stable_42_suspects) == 42
 
-    # S2a lists preparation concentrations by fortification tier. S8c lists evaluation concentrations by sample.
     design_conc_map: dict[tuple[str, str], float] = {}
     for _, r in s2a_clean.iterrows():
         cname = str(r["Compound"])
@@ -135,6 +317,11 @@ def main() -> None:
         raise ValueError(f"Conflicting eval_conc_M within (Sample, Compound): {conc_nunique[conc_nunique > 1].to_dict()}")
     eval_conc_map: dict[tuple[str, str], float] = df_s8c.groupby(["Sample", "Compound"])["eval_conc_M"].first().to_dict()
 
+    recomp_err = np.log10(df_s8c["pred_M"] / df_s8c["eval_conc_M"])
+    max_s8c_err_diff = float(np.nanmax(np.abs(np.abs(recomp_err) - np.abs(df_s8c["log_err"]))))
+    if max_s8c_err_diff > 1e-12:
+        raise ValueError(f"Table S8c log-error verification exceeded tolerance: {max_s8c_err_diff}")
+
     eval_sa_sb_list = [
         eval_conc_map[(f"{mat}a", c)] / eval_conc_map[(f"{mat}b", c)]
         for mat in ("S1", "S2", "S3")
@@ -142,8 +329,6 @@ def main() -> None:
         if (f"{mat}a", c) in eval_conc_map and (f"{mat}b", c) in eval_conc_map
     ]
     eval_sa_sb_arr = np.asarray(eval_sa_sb_list, dtype=float)
-
-    import re as _re
 
     def _parse_s1b_wf_count(v: object) -> int:
         m_v = _re.match(r"^(\d+)", str(v).strip())
@@ -157,9 +342,10 @@ def main() -> None:
         .set_index("Compound")
     )
 
-    susp_meta_cols = ["Compound", "Chemical class", "logP", "bpKa", "apKa", "mz", "canon_smiles", "inchikey", "ik14", "murcko_scaffold"] + RDKIT_PHYSCHEM_COLS + [
-        f"mfp_{b}" for b in range(64)
-    ]
+    susp_meta_cols = [
+        "Compound", "Chemical class", "logP", "bpKa", "apKa", "mz",
+        "canon_smiles", "inchikey", "ik14", "murcko_scaffold",
+    ] + RDKIT_PHYSCHEM_COLS + [f"mfp_{b}" for b in range(64)]
     susp_meta = comp_curated[comp_curated["Kind of compound"] == "Suspect"][susp_meta_cols].drop_duplicates(subset=["Compound"])
 
     confirmed_runs_map = {
@@ -169,10 +355,10 @@ def main() -> None:
 
     grid_stats = {}
     flow_rows = [
-        {"benchmark": "NORMAN (Malm 2024)", "stage": "1. Participating Institutions (Table S4)", "count": n_institutions_s4, "notes": "37 participating laboratories (4 submitted 2 distinct workflows)"},
-        {"benchmark": "NORMAN (Malm 2024)", "stage": "2. Anonymized Workflow IDs (L1-L41)", "count": len(all_workflow_ids), "notes": f"41 workflow IDs in S8; {n_datasets_s5} unlinked instrument dataset codes in S5"},
-        {"benchmark": "NORMAN (Malm 2024)", "stage": "3. Fortified Entries (Table S2a)", "count": int(len(s2a_clean)), "notes": f"45 target suspects + 3 ILIS; nominal Sa/Sb spike ratio = {float(np.median(nominal_sa_sb_ratios)):.1f}x across 126 matrix-suspect pairs (S8c eval_conc_M median = {float(np.median(eval_sa_sb_arr)):.2f}x, P10-P90 = {float(np.quantile(eval_sa_sb_arr, 0.10)):.2f}x-{float(np.quantile(eval_sa_sb_arr, 0.90)):.2f}x)"},
-        {"benchmark": "NORMAN (Malm 2024)", "stage": "4. Stable Master Suspect Panel (After S6b)", "count": len(stable_42_suspects), "notes": "42 compounds across 23 scaffold labels (22 cyclic + 1 ACYCLIC); Ampicillin, Dazomet, Simvastatin excluded globally (Table S6b)"},
+        {"benchmark": "NORMAN (Malm 2024, ESI+)", "stage": "1. Participating Institutions (Table S4)", "count": n_institutions_s4, "notes": "37 participating laboratories (4 submitted 2 distinct workflows)"},
+        {"benchmark": "NORMAN (Malm 2024, ESI+)", "stage": "2. Anonymized Workflow IDs (L1-L41)", "count": len(all_workflow_ids), "notes": f"41 workflow IDs in S8; {n_datasets_s5} unlinked instrument dataset codes in S5"},
+        {"benchmark": "NORMAN (Malm 2024, ESI+)", "stage": "3. Fortified Entries (Table S2a)", "count": int(len(s2a_clean)), "notes": f"45 target suspects + 3 ILIS; S2a compound-by-tier Sa/Sb ratio = {float(np.median(nominal_sa_sb_ratios)):.1f}x across 126 matrix-suspect pairs (S8c eval_conc_M median = {float(np.median(eval_sa_sb_arr)):.2f}x)"},
+        {"benchmark": "NORMAN (Malm 2024, ESI+)", "stage": "4. Stable Master Suspect Panel (After S6b)", "count": len(stable_42_suspects), "notes": "42 compounds across 23 scaffold labels (22 cyclic + 1 ACYCLIC); Ampicillin, Dazomet, Simvastatin excluded globally (Table S6b)"},
     ]
 
     wide_by_rset: dict[str, pd.DataFrame] = {}
@@ -252,7 +438,7 @@ def main() -> None:
             [
                 {"benchmark": f"NORMAN ({rset})", "stage": "5. Active Workflows and Sample Runs", "count": n_el_runs, "notes": f"{n_el_wf} active workflow IDs ({41*6 - n_el_runs} runs non-participating or lacking raw files)"},
                 {"benchmark": f"NORMAN ({rset})", "stage": "6. Eligible Master Fortified Cells", "count": int(len(elig_grid)), "notes": f"{n_el_runs} active runs x 42 stable suspects (0 active runs with zero quantified entries)"},
-                {"benchmark": f"NORMAN ({rset})", "stage": "7. Quantified with RandFor-IE (Evaluable Subset)", "count": int(len(rf_eval_sub)), "notes": f"{len(elig_rf_wfs)} workflows x {n_rf_comp} compounds ({n_rf_scaf} scaffold labels; {', '.join(no_rf_comps)} lacks RandFor-IE); S8c abstentions = {int(status_counts.get('ELIGIBLE_REPORTED_ABSTAINED_NO_RF', 0))}; Absent from S8c = {int(elig_grid['missed'].sum())}"},
+                {"benchmark": f"NORMAN ({rset})", "stage": "7. Quantified with RandFor-IE (Primary Subset)", "count": int(len(rf_eval_sub)), "notes": f"{len(elig_rf_wfs)} workflows x {n_rf_comp} compounds ({n_rf_scaf} scaffold labels; {', '.join(no_rf_comps)} lacks RandFor-IE); Non-RF quantified = {int(status_counts.get('ELIGIBLE_REPORTED_ABSTAINED_NO_RF', 0))}; Absent from S8c = {int(elig_grid['missed'].sum())}"},
             ]
         )
 
@@ -283,155 +469,45 @@ def main() -> None:
         ["reprocessed_qual_minus_quant_workflows", "Compound"], ascending=[False, True]
     ).reset_index(drop=True).to_csv(tab_dir / "norman_s1b_vs_s8c_qual_quant_audit.csv", index=False)
 
+    pfas_df, pfas_stats = curate_pu2025_pfas(raw_dir / "pu2025_216_2025_5796_MOESM2_ESM.xlsx", proc_dir)
+    ext_stats = curate_pu2024_and_kruve2021_external(raw_dir, proc_dir)
+    flow_rows.extend(
+        [
+            {"benchmark": "EPA-Kruve PFAS (Pu 2025, ESI-)", "stage": "1. Mass-Labeled PFAS Fortified Measurements", "count": pfas_stats["total_valid_rows"], "notes": f"{pfas_stats['unique_mass_labeled_pfas']} isotopically labeled PFAS across Solvent (456), Sludge (444), and Drinking Water (357) spanning {pfas_stats['conc_min_ng_g']}-{pfas_stats['conc_max_ng_g']} ng/g ({pfas_stats['dynamic_range_fold']}x)"},
+            {"benchmark": "EPA-Kruve PFAS (Pu 2025, ESI-)", "stage": "2. Complete Three-Method Evaluable Subset", "count": pfas_stats["complete_three_estimator_rows"], "notes": f"{pfas_stats['evaluable_iereg_pfas']} PFAS quantified simultaneously by IEreg, BRFglobal, and BRFexpert (MPFBA lacks LOO IEreg)"},
+        ]
+    )
+
     k_pub_stats = df_k_merged.groupby("publication").agg(n_rows=("reported_log_response", "count"), n_ik14=("ik14", "nunique"))
     n_k_ge40 = int((k_pub_stats["n_rows"] >= 40).sum())
     n_k_paired = int(((k_pub_stats["n_rows"] >= 40) & (k_pub_stats["n_ik14"] >= 25)).sum())
     flow_rows.extend(
         [
-            {"benchmark": "Kruve IE Archive", "stage": "1. Clean Experimental Measurements", "count": int(len(df_k_merged)), "notes": f"{n_k_pos:,} ESI(+) and {n_k_neg:,} ESI(-) rows; {df_k_merged['ik14'].nunique():,} unique InChIKey14 across {df_k_merged['murcko_scaffold'].nunique()} Murcko scaffold labels"},
-            {"benchmark": "Kruve IE Archive", "stage": "2. Source Literature Study Groups", "count": int(df_k_merged["publication"].nunique()), "notes": f"Spanning {df_k_merged['instrument_model'].nunique()} reported MS instrument models"},
-            {"benchmark": "Kruve IE Archive", "stage": "3. Target Studies (n >= 40 Rows)", "count": n_k_ge40, "notes": f"{n_k_paired} paired multi-compound studies (threshold >=25 unique InChIKey14; observed range 30-637); Bedner (5) & Henriksen (14) reported separately"},
+            {"benchmark": "Kruve IE Archive (Stage-1 Scale)", "stage": "1. Clean Experimental Measurements", "count": int(len(df_k_merged)), "notes": f"{n_k_pos:,} ESI(+) and {n_k_neg:,} ESI(-) rows; {df_k_merged['ik14'].nunique():,} unique InChIKey14 across {df_k_merged['murcko_scaffold'].nunique()} Murcko scaffold labels"},
+            {"benchmark": "Kruve IE Archive (Stage-1 Scale)", "stage": "2. Source Literature Study Groups", "count": int(df_k_merged["publication"].nunique()), "notes": f"Spanning {df_k_merged['instrument_model'].nunique()} reported MS instrument models"},
+            {"benchmark": "Kruve IE Archive (Stage-1 Scale)", "stage": "3. Target Studies (n >= 40 Rows)", "count": n_k_ge40, "notes": f"{n_k_paired} paired multi-compound studies (threshold >=25 unique InChIKey14; observed range 30-637)"},
         ]
     )
 
-    from rdkit import Chem
-    from rdkit.Chem import Descriptors
-
-    g_s1 = read_xlsx_raw_grid(raw_dir / "wong2025_jf5c00264_si_002.xlsx", "Native Pesticide Listing")
-    s1_by_name: dict[str, tuple] = {}
-    s1_by_cas: dict[str, tuple] = {}
-    for r in g_s1[1:]:
-        if len(r) >= 7 and r[0].strip():
-            rec = (r[0].strip(), r[1].strip(), r[3].strip(), r[4].strip(), r[5].strip(), r[6].strip())
-            if rec[0] not in s1_by_name or (not s1_by_name[rec[0]][1] and rec[1]):
-                s1_by_name[rec[0]] = rec
-            cas_tok = rec[2].split()[0] if rec[2] else ""
-            if cas_tok and cas_tok != "Not" and (cas_tok not in s1_by_cas or (not s1_by_cas[cas_tok][1] and rec[1])):
-                s1_by_cas[cas_tok] = rec
-
-    w_smi_df = pd.read_csv(raw_dir / "wong2025_pesticide_smiles_curated.csv")
-    assert len(w_smi_df) == 1087, f"Expected 1,087 numbered entries in Wong Table S6, got {len(w_smi_df)}"
-    n_name_variants_10_vs_100 = int((w_smi_df["name_10ppb"].astype(str).str.strip() != w_smi_df["name_100ppb"].astype(str).str.strip()).sum())
-
-    w_ex = w_smi_df[w_smi_df["mass_verified"] == False].copy()
-    ex_cas_not_avail = int(w_ex["cas"].fillna("").astype(str).str.contains("Not available", case=False).sum())
-    ex_cas_blank = int((w_ex["cas"].isna() | (w_ex["cas"].astype(str).str.strip() == "")).sum())
-    ex_cas_unmatched = int(len(w_ex) - ex_cas_not_avail - ex_cas_blank)
-    assert len(w_ex) == 87 and ex_cas_not_avail == 77 and ex_cas_blank == 1 and ex_cas_unmatched == 9
-
-    w_ver = w_smi_df[w_smi_df["mass_verified"] == True].copy().reset_index(drop=True)
-    max_s1_mass_diff = 0.0
-    n_salt_stripped = 0
-    s1_special_notes = 0
-    for _, wr in w_ver.iterrows():
-        sm = str(wr["raw_smiles"])
-        if "." in sm:
-            n_salt_stripped += 1
-        mf = Chem.MolFromSmiles(sm)
-        mp = largest_fragment_mol(sm)
-        target_m, src_tag = _lookup_s1_reference_mass(s1_by_name, s1_by_cas, wr)
-        if "AdductMinus" in src_tag:
-            s1_special_notes += 1
-        d_min = min(
-            abs(Descriptors.ExactMolWt(mf) - target_m),
-            abs(Descriptors.ExactMolWt(mp) - target_m),
-            abs(Descriptors.ExactMolWt(mp) - 1.0072765 - target_m),
-            abs(Descriptors.ExactMolWt(mp) + 1.0072765 - target_m),
-        )
-        max_s1_mass_diff = max(max_s1_mass_diff, float(d_min))
-        if d_min >= UNIFIED_MASS_TOL_DA:
-            raise ValueError(f"Direct Table S1 mass verification failed (< {UNIFIED_MASS_TOL_DA} Da) on Wong #{wr['number']} ({wr['s1_name']}): diff={d_min:.5f} Da")
-
-    w_mol_tbl = compute_molecular_table(w_ver["raw_smiles"].unique().tolist(), n_fp_bits=64)
-    w_ver_curated = w_ver.rename(columns={"mw": "source_mw"}).merge(
-        w_mol_tbl, on="raw_smiles", how="inner", validate="many_to_one"
-    ).reset_index(drop=True)
-    w_ver_curated.to_csv(proc_dir / "wong2025_pesticides_rdkit.csv", index=False)
-
-    dup_ik_counts = w_ver_curated["ik14"].value_counts()
-    n_dup_ik14_groups = int((dup_ik_counts > 1).sum())
-    n_dup_ik14_entries = int(dup_ik_counts[dup_ik_counts > 1].sum())
-
-    g_w10 = read_xlsx_raw_grid(raw_dir / "wong2025_jf5c00264_si_007.xlsx", "03_False Negative Pest 10 ppb ")
-    g_w100 = read_xlsx_raw_grid(raw_dir / "wong2025_jf5c00264_si_007.xlsx", "04_False Negative Pest 100 ppb ")
-    w_matrices = ["Apple", "Banana", "Broccoli", "Carrot", "Grape", "Lettuce", "Orange", "Potato", "Strawberry", "Tomato"]
-    w_labs = ["Lab_1", "Lab_2", "Lab_3"]
-    w_col_meta = [(4 + m_i * 6 + l_i * 2 + (dup - 1), mat, lab, dup) for m_i, mat in enumerate(w_matrices) for l_i, lab in enumerate(w_labs) for dup in (1, 2)]
-
-    ver_num_set = set(w_ver_curated["number"].astype(int))
-    w_cells = []
-    strata_counts = {
-        ("Included_1000", 10): {"det_1": 0, "blank_unrep": 0, "xs_excluded": 0},
-        ("Included_1000", 100): {"det_1": 0, "blank_unrep": 0, "xs_excluded": 0},
-        ("Excluded_87_NoVerifiedStructure", 10): {"det_1": 0, "blank_unrep": 0, "xs_excluded": 0},
-        ("Excluded_87_NoVerifiedStructure", 100): {"det_1": 0, "blank_unrep": 0, "xs_excluded": 0},
-    }
-    w_unnumbered_rows_skipped = 0
-    for conc_ppb, grid_w, s_row, e_row in [(10, g_w10, 7, 1094), (100, g_w100, 8, 1096)]:
-        for r_i in range(s_row, e_row):
-            r = grid_w[r_i]
-            if not r[2].strip().isdigit():
-                w_unnumbered_rows_skipped += 1
-                continue
-            p_num = int(r[2].strip())
-            in_ver = p_num in ver_num_set
-            st_key = ("Included_1000" if in_ver else "Excluded_87_NoVerifiedStructure", conc_ppb)
-            for c_idx, mat, lab, dup in w_col_meta:
-                v_str = r[c_idx].strip() if c_idx < len(r) else ""
-                if v_str == "1":
-                    strata_counts[st_key]["det_1"] += 1
-                elif v_str == "":
-                    strata_counts[st_key]["blank_unrep"] += 1
-                else:
-                    strata_counts[st_key]["xs_excluded"] += 1
-                    continue
-                if in_ver:
-                    w_cells.append(
-                        {
-                            "number": p_num,
-                            "conc_ppb": conc_ppb,
-                            "matrix": mat,
-                            "lab": lab,
-                            "dup": dup,
-                            "run_id": f"{lab}_{mat}_{conc_ppb}ppb_r{dup}",
-                            "unreported": 0 if v_str == "1" else 1,
-                        }
-                    )
-    w_cells_df = pd.DataFrame(w_cells)
-    w_cells_df.to_csv(proc_dir / "wong2025_fortified_cells_clean.csv", index=False)
-
-    inc_audit_rows = []
-    for (stratum, conc_ppb), cts in strata_counts.items():
-        clean_n = cts["det_1"] + cts["blank_unrep"]
-        inc_audit_rows.append(
-            {
-                "stratum": stratum,
-                "n_entries": 1000 if stratum == "Included_1000" else 87,
-                "conc_ug_kg": conc_ppb,
-                "confirmed_detect_1_cells": cts["det_1"],
-                "blank_unreported_cells": cts["blank_unrep"],
-                "unconfirmed_xs_excluded_cells": cts["xs_excluded"],
-                "clean_binary_cells": clean_n,
-                "unreported_rate_pct": round(cts["blank_unrep"] / max(clean_n, 1) * 100.0, 2),
-            }
-        )
-    pd.DataFrame(inc_audit_rows).to_csv(tab_dir / "wong2025_inclusion_and_isomer_audit.csv", index=False)
-
-    w_ambig_ver1000 = strata_counts[("Included_1000", 10)]["xs_excluded"] + strata_counts[("Included_1000", 100)]["xs_excluded"]
-    w_ambig_ex87 = strata_counts[("Excluded_87_NoVerifiedStructure", 10)]["xs_excluded"] + strata_counts[("Excluded_87_NoVerifiedStructure", 100)]["xs_excluded"]
-    ex87_10_pct = round(strata_counts[("Excluded_87_NoVerifiedStructure", 10)]["blank_unrep"] / (strata_counts[("Excluded_87_NoVerifiedStructure", 10)]["det_1"] + strata_counts[("Excluded_87_NoVerifiedStructure", 10)]["blank_unrep"]) * 100.0, 2)
-    ex87_100_pct = round(strata_counts[("Excluded_87_NoVerifiedStructure", 100)]["blank_unrep"] / (strata_counts[("Excluded_87_NoVerifiedStructure", 100)]["det_1"] + strata_counts[("Excluded_87_NoVerifiedStructure", 100)]["blank_unrep"]) * 100.0, 2)
-
-    flow_rows.extend(
-        [
-            {"benchmark": "Wong Produce nDATA (2025)", "stage": "1. Numbered Fortified Entries (Table S6)", "count": 1087, "notes": f"3 laboratories (FDA, CFIA, CDFA) x 10 produce matrices x 2 tiers (10 & 100 ug/kg) x 2 duplicates; 1 unnumbered adduct row excluded; {n_name_variants_10_vs_100} cross-tier name variants matched by index"},
-            {"benchmark": "Wong Produce nDATA (2025)", "stage": "2. Mass-Verified Entries (<0.025 Da vs Table S1)", "count": int(len(w_ver_curated)), "notes": f"986 unique InChIKey14 ({n_dup_ik14_groups} isomer pairs) across {w_ver_curated['murcko_scaffold'].nunique()} scaffold labels; 87 entries without verified structure excluded (77 CAS='Not available', 1 blank CAS, 9 unmatched CAS; excluded non-reporting = {ex87_10_pct:.2f}% / {ex87_100_pct:.2f}%)"},
-            {"benchmark": "Wong Produce nDATA (2025)", "stage": "3. Clean Binary Fortified Cells (Included 1,000)", "count": int(len(w_cells_df)), "notes": f"Out of 120,000 cells ({w_ambig_ver1000} unconfirmed 'x'/'s' cells [0.028%] excluded; 6,151 unreported = {w_cells_df['unreported'].mean()*100:.2f}% overall: 6.78% at 10 ug/kg, 3.47% at 100 ug/kg)"},
-        ]
-    )
     pd.DataFrame(flow_rows).to_csv(tab_dir / "cohort_and_eligibility_flow.csv", index=False)
 
     audit_payload = {
+        "malm2024_norman": {
+            "participating_institutions_table_s4": n_institutions_s4,
+            "anonymized_workflow_ids": 41,
+            "table_s5_instrument_datasets": n_datasets_s5,
+            "raw_s8c_rows": int(len(df_s8c)),
+            "max_s8c_log_error_diff": max_s8c_err_diff,
+            "spiked_entries_s2a": int(len(s2a_clean)),
+            "suspects_s1b": len(all_45_suspects),
+            "ilis_s2a": ilis_in_s2a,
+            "globally_excluded_unstable_s6b": globally_excluded_unstable,
+            "stable_evaluated_suspects": len(stable_42_suspects),
+            "unique_stable_suspect_scaffolds": int(susp_meta[susp_meta["Compound"].isin(stable_42_suspects)]["murcko_scaffold"].nunique()),
+            "grids": grid_stats,
+        },
+        "pu2025_pfas_matrix": pfas_stats,
+        "external_cross_study_benchmarks": ext_stats,
         "kruve_response": {
             "clean_rows": int(len(df_k_merged)),
             "esi_pos_rows": n_k_pos,
@@ -443,48 +519,6 @@ def main() -> None:
             "unique_instrument_models": int(df_k_merged["instrument_model"].nunique()),
             "target_studies_ge40_rows": n_k_ge40,
             "paired_target_studies_ge30_ik14": n_k_paired,
-        },
-        "malm2024_norman": {
-            "participating_institutions_table_s4": n_institutions_s4,
-            "anonymized_workflow_ids": 41,
-            "table_s5_instrument_datasets": n_datasets_s5,
-            "raw_s8c_rows": int(len(df_s8c)),
-            "spiked_entries_s2a": int(len(s2a_clean)),
-            "suspects_s1b": len(all_45_suspects),
-            "ilis_s2a": ilis_in_s2a,
-            "globally_excluded_unstable_s6b": globally_excluded_unstable,
-            "stable_evaluated_suspects": len(stable_42_suspects),
-            "unique_stable_suspect_scaffolds": int(susp_meta[susp_meta["Compound"].isin(stable_42_suspects)]["murcko_scaffold"].nunique()),
-            "crosswalk_audit_note": "Table S4 (37 institutions), Table S5 (41 anonymized dataset codes DS_AF..DS_WL), and Table S8a-c (41 anonymized workflow IDs L1..L41) are intentionally unlinked in the public SI. Evaluation units are held-out workflow IDs (L1..L41).",
-            "grids": grid_stats,
-        },
-        "wong2025_external_ndata": {
-            "total_numbered_pesticides_s6": 1087,
-            "unnumbered_duplicate_adduct_rows_skipped": w_unnumbered_rows_skipped,
-            "cross_tier_name_variants_matched_by_number": n_name_variants_10_vs_100,
-            "mass_verified_pesticides": int(len(w_ver_curated)),
-            "direct_s1_mass_tolerance_da": UNIFIED_MASS_TOL_DA,
-            "max_observed_s1_mass_diff_da": round(max_s1_mass_diff, 6),
-            "s1_adduct_derived_reference_mass_entries": s1_special_notes,
-            "salt_stripped_entries": n_salt_stripped,
-            "duplicate_ik14_isomer_groups": n_dup_ik14_groups,
-            "duplicate_ik14_total_entries": n_dup_ik14_entries,
-            "excluded_no_verified_structure_total": int(len(w_ex)),
-            "excluded_breakdown": {
-                "cas_not_available": ex_cas_not_avail,
-                "cas_blank": ex_cas_blank,
-                "cas_present_unmatched_mass": ex_cas_unmatched,
-            },
-            "unique_ik14": int(w_ver_curated["ik14"].nunique()),
-            "unique_murcko_scaffolds": int(w_ver_curated["murcko_scaffold"].nunique()),
-            "clean_fortified_cells": int(len(w_cells_df)),
-            "ambiguous_xs_cells_excluded_ver1000": int(w_ambig_ver1000),
-            "ambiguous_xs_cells_excluded_ex87": int(w_ambig_ex87),
-            "unreported_rate_overall_pct": round(float(w_cells_df["unreported"].mean() * 100.0), 2),
-            "unreported_rate_10ppb_pct": round(float(w_cells_df[w_cells_df["conc_ppb"] == 10]["unreported"].mean() * 100.0), 2),
-            "unreported_rate_100ppb_pct": round(float(w_cells_df[w_cells_df["conc_ppb"] == 100]["unreported"].mean() * 100.0), 2),
-            "excluded_87_unreported_rate_10ppb_pct": ex87_10_pct,
-            "excluded_87_unreported_rate_100ppb_pct": ex87_100_pct,
         },
     }
     (audit_dir / "data_curation_audit.json").write_text(json.dumps(audit_payload, indent=2, ensure_ascii=False), encoding="utf-8")

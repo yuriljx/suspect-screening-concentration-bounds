@@ -1,47 +1,39 @@
-# Testing Sample Response in Upper Concentration Bounds for Suspect Screening by High-Resolution Mass Spectrometry
+# Sharing Compound-Specific Residuals within a Coordinated Laboratory Network Narrows Upper Concentration Bounds in High-Resolution Mass Spectrometry Screening
 
-This archive reproduces the finite-panel concentration-bound benchmark, the study-specific response calibration comparison, and the closed-list reporting analyses.
+This repository reproduces a retrospective evaluation of compound-specific concentration errors across laboratory workflows. It tests whether residuals from other workflows narrow upper concentration bounds, how often those bounds cover the reference, and which threshold exceedances are missed at a fixed number of confirmations. The NORMAN collaborative trial is the primary dataset. Two PFAS experiments, Swiss groundwater samples, and a literature response collection test transfer to other analytical settings.
 
-## Installation and inputs
+## Reproduce the results
 
-The analyses were tested with Python 3.10.11. Install the pinned dependencies and retrieve the source data in an active Python 3.10 environment.
+In a Python 3.10 environment, run these commands from the repository root. The reference environment used Python 3.10.11 and the package versions in `requirements.txt`.
 
 ```sh
 python -m pip install -r requirements.txt
 python fetch_raw_data.py
-```
-
-The archive includes the Wong structure crosswalk, with the source of each resolved structure. The fetcher retrieves the other five files. Data curation checks the byte count and SHA-256 of all six files against `data/FILE_MANIFEST.csv`. If a host is unavailable, the source links in the manifest identify the files to place in `data/raw/`.
-
-- [Malm et al., 2024](https://doi.org/10.1021/acs.analchem.4c02902) supplies the NORMAN trial tables and participant template. Table S2a supplies preparation values and Table S8c the evaluation values used in the ring trial.
-- [Kruve collection](https://github.com/kruvelab/Ionization_Efficiency_Collection) supplies source-reported values on study-specific scales. The positive-ion [Liigand study](https://doi.org/10.1038/s41598-020-62573-z) provides the single-condition reference used for the auxiliary ranking covariate.
-- [Wong et al., 2025](https://doi.org/10.1021/acs.jafc.5c00264) and [EPA data archive](https://doi.org/10.23719/d-9tbw) supply the pesticide listings and reporting cells. The included crosswalk links the source listing to public chemical records. Source data and structure records retain their respective terms. The MIT license applies to the original software.
-
-## Reproduction
-
-```sh
 python run_all.py
 ```
 
-The runner executes the tests, prepares the data, evaluates concentration bounds and study-specific responses, ranks unreported compounds, and generates the sensitivity analyses, figures, and tables. The scripts fix the random seeds. Numerical results may show small floating-point differences across platforms.
+The fetcher verifies the size and SHA-256 digest of each of the six input files, including any already present in `data/raw/`. If an upstream host is unavailable, use the cited source to obtain the file under the name in `data/FILE_MANIFEST.csv`, then rerun the fetcher. Once the inputs and dependencies are installed, the analyses run offline. The complete run includes repeated out-of-sample model fits and computationally intensive resampling.
 
-Individual analyses can be run from the archive root after `python scripts/01_curate_and_verify_data.py`.
-
-```sh
-python scripts/03_run_malm_qnta_crc_exp.py --references-only --jobs 4
-python scripts/03_run_malm_qnta_crc_exp.py --partition-decisions-only --jobs 4
-python scripts/03_run_malm_qnta_crc_exp.py --example
-python scripts/04_run_blindspot_triage_exp.py --write-predictions
-python scripts/10_run_wong_external_validation.py --write-predictions
-```
-
-The partition analysis writes decision counts and rates for the eight-input model, the calibration-panel quantile, and the fixed tenfold multiplier at 1.20 µM across five scaffold partitions to `results/tables/exp2_partition_decisions.csv`. The NORMAN ranking script produces the grid read by the Wong ranking script. The single-record example fits one archive fold and prints an upper bound from the observable inputs of a held-out record. `--workflow` and `--fold` select a different archive fit. For a separate input CSV, use `--example-input path/to/records.csv`. The required fields are `RandFor-IE` (positive mol/L point estimate), `matrix` (HPLC, tap or surface), `logP`, `bpKa`, `apKa`, `mz`, `tpsa`, and `murcko_scaffold`. Missing pKa values follow the benchmark defaults. The example expects a target scaffold absent from the selected source fold. Its estimates are calibrated to the archive panel.
+To run only the primary network and transfer analyses, execute `python scripts/01_curate_and_verify_data.py` followed by `python scripts/12_run_voi_network_and_boundary_suite.py`. The test suite can be run separately with `python -m unittest discover -s tests -v`.
 
 ## Outputs
 
-- NORMAN workflow and scaffold tests, paired reference definitions, coverage, dilution, threshold counts and quantitative comparisons use `results/tables/exp2_*.csv`. Paired reference predictions are exported to `results/audits/norman_reference_predictions.csv.gz`.
-- The Kruve scale crosswalk, fold predictions, split definitions, individual anchor panels and matched comparisons use `results/tables/exp1_kruve_*`.
-- Paired NORMAN reporting counts and two-tier reconstructions use `exp3a_*.csv`. NORMAN ranking results by panel and method use `exp3b_panel_metrics.csv` and `exp3b_blindspot_triage_summary.csv`. Each Top-K column records its actual K. A blank indicates an unevaluated budget.
-- Wong E1 and E2 comparisons, lab/fold results, marker sensitivity and split sensitivity use `exp4_wong_*.csv`. E1 budgets are 25/50/100 and E2 budgets are 10/20/40. The Liigand-based source-disjoint predictions for both datasets are in `exp3_source_response_predictions.csv` and `exp4_source_response_predictions.csv`.
-- The two ranking commands above write candidate scores with test-fold identifiers in `results/predictions/`. Recall@K is averaged over runs with at least one unreported candidate. Precision@K includes every tested run and uses the smaller of K and the candidate count. NORMAN scores are averaged across the applicable QC panels or held-out scaffold panels.
-- Ablation tables use `results/tables/ablation*.csv`. Main and supplementary figure outputs are under `results/figures/` and the table-of-contents graphic is under `manuscript/`. A full run writes the formatted tables to `results/tables/publication_tables.md` and the machine-readable supplement to `manuscript/Supporting_Data.zip`.
+| Location | Contents |
+| --- | --- |
+| `results/tables/exp6a_norman_voi_main_rf.csv` | Main NORMAN comparison of upper bounds, empirical coverage and confirmation workload |
+| `results/tables/exp6b_norman_per_lab_coverage_rf.csv` | Coverage by workflow for each information-sharing strategy |
+| `results/tables/exp6q_deployment_and_calibration_source_audit.csv` | Donor counts, reagent-water libraries, concentration schedules and PFAS starting calibrations |
+| `results/tables/publication_tables.md` | Formatted main and supplementary tables |
+| `results/figures/` and `manuscript/` | Figures, graphical abstract and `Supporting_Data.zip` |
+
+The supporting-data archive contains 31 summary CSVs and an English file guide. In NORMAN, Table S2a supplies the compound-by-tier reference (`design_conc_M`, schedules Sa and Sb). Table S8c supplies the evaluation reference used in the published error calculations (`eval_conc_M`, source field "Spiked concentration"). Individual NORMAN reference cells and predictions and individual Kruve compound/condition residuals are regenerated in `results/tables/exp2_reference_cells.csv`, `results/audits/norman_reference_predictions.csv.gz` and `results/audits/kruve_condition_group_residuals.csv`.
+
+## Data sources and terms
+
+- **NORMAN collaborative trial.** Malm et al. provide the participant and centrally reprocessed master tables and the reporting template. The two Figshare deposits specify CC BY-NC 4.0. Workflow grouping and the dilution comparison also use the 2026 follow-up. [Master tables](https://doi.org/10.1021/acs.analchem.4c02902.s001) · [Reporting template](https://doi.org/10.1021/acs.analchem.4c02902.s002) · [License](https://creativecommons.org/licenses/by-nc/4.0/) · [Follow-up article](https://doi.org/10.3390/molecules31050875)
+- **Mass-labeled PFAS.** Pu et al. measured PFAS in solvent, drinking water and sewage sludge. The EPA catalog lists the ScienceHub data terms, including the stated U.S. public-domain default for EPA-produced data. [Data](https://doi.org/10.23719/d-5dvh) · [Article](https://doi.org/10.1007/s00216-025-05796-1) · [EPA terms](https://pasteur.epa.gov/license/sciencehub-license.html)
+- **Native PFAS.** Pu et al. provide the independent native-standard benchmark in the supplementary ZIP for the 2024 article. Springer lists CC BY 4.0 for the article, with exceptions for separately credited material. [Article and supplementary file](https://doi.org/10.1007/s00216-023-05117-4)
+- **Swiss groundwater.** Kruve, Kiefer and Hollender provide the groundwater benchmark in their public repository. [Data](https://github.com/kruvelab/semi-quantification-water-micropollutants/tree/60de66714545fda9486f5bcbdb2432348f5d80fe) · [Article](https://doi.org/10.1007/s00216-020-03109-2)
+- **Literature response collection.** Liigand et al. compile literature responses on source-specific scales. [Data](https://github.com/kruvelab/Ionization_Efficiency_Collection/tree/a85b9acb89b0a3e50d31775837f1001939643d98) · [Article](https://doi.org/10.1016/j.aca.2020.11.049)
+
+The MIT license covers the original Python code. Input files retain their upstream terms. The two Kruve repositories have no explicit repository license at the linked revisions. The supporting-data archive supplies calculated summary tables with no separate license assigned.

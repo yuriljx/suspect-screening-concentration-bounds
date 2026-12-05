@@ -93,7 +93,6 @@ def prediction_example(data, features, workflow="L1", fold=0, new_input=None):
             if "murcko_scaffold" not in records or records.murcko_scaffold.isna().any():
                 raise ValueError("Provide the RDKit Murcko scaffold label used by the study for each new record")
         inputs = encode_inputs(records)
-        # Predictions for a new scaffold average all four source models.
         inputs["murcko_scaffold"] = records.murcko_scaffold
         if inputs.murcko_scaffold.isin(pd.concat([fit.murcko_scaffold, cal.murcko_scaffold])).any():
             raise ValueError("The example requires a scaffold outside the selected source fold")
